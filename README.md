@@ -19,9 +19,9 @@ Tested on **MacBook Pro 15" Retina (Late 2013 / Mid 2014, MacBookPro11,2 / MacBo
   * **Workqueue Stall (`msleep(1)`)**: Once delay counting fails, early IRQs cause `azx_position_ok` to fail, activating `azx_irq_pending_work`. Inside this fallback loop, the driver executes **`msleep(1)`** on every period update, injecting massive periodic latency into the real-time audio thread.
   * **64-bit DMA IOMMU Fault**: Controller issues 64-bit DMA addresses triggering Intel VT-d (DMAR) PTE non-zero reserved field faults (`[DMA Read NO_PASID] Request device [00:03.0] fault addr 0xff800000 [fault reason 0x0c]`).
 * **Solution**:
-  * Apply `AZX_DCAPS_POSFIX_LPIB` to Haswell HDMI (matching the Broadwell HDMI fix) to read hardware LPIB directly.
+  * Apply `AZX_DCAPS_POSFIX_LPIB` to Haswell HDMI (matching upstream Broadwell HDMI) to read hardware LPIB directly, eliminating position buffer drift and delay counting errors.
   * Apply `AZX_DCAPS_NO_64BIT` to restrict DMA to 32-bit addressable memory, fixing DMAR PTE faults.
-  * Set `bdl_pos_adj = 0` for Haswell HDMI devices (`0x0a0c`, `0x0c0c`, `0x0d0c`) to return `-1` on early IRQs instead of entering the blocking `msleep(1)` workqueue.
+  * Retain default `bdl_pos_adj = 32`: with `AZX_DCAPS_POSFIX_LPIB`, hardware LPIB is guaranteed to meet the target period boundary upon interrupt, so `azx_position_ok` returns `1` immediately without workqueue stalls or dropped IRQs.
 
 ---
 
