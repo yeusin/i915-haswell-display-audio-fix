@@ -22,6 +22,8 @@ Tested on **MacBook Pro 15" Retina (Late 2013 / Mid 2014, MacBookPro11,2 / MacBo
   * Apply `AZX_DCAPS_POSFIX_LPIB` to Haswell HDMI (matching upstream Broadwell HDMI) to read hardware LPIB directly, eliminating position buffer drift and delay counting errors.
   * Apply `AZX_DCAPS_NO_64BIT` to restrict DMA to 32-bit addressable memory, fixing DMAR PTE faults.
   * Retain default `bdl_pos_adj = 32`: with `AZX_DCAPS_POSFIX_LPIB`, hardware LPIB is guaranteed to meet the target period boundary upon interrupt, so `azx_position_ok` returns `1` immediately without workqueue stalls or dropped IRQs.
+  * Remove `AZX_DCAPS_PM_RUNTIME` (matching Ivy Bridge HDMI): prevents the controller from entering PCI D3hot runtime suspend during idle or screen blanking, eliminating audio clock loss and avoiding the need to hotplug HDMI via KVM.
+  * Add detailed `dev_info` / `dev_info_ratelimited` diagnostic logging (`hda-intel:`) across every part of the patch (LPIB position fix & IRQ timing, 32-bit DMA mask, i915 display power/BCLK, and PM/runtime PM lifecycle) for transparent tracking in `dmesg`.
 
 ---
 
@@ -30,6 +32,7 @@ Tested on **MacBook Pro 15" Retina (Late 2013 / Mid 2014, MacBookPro11,2 / MacBo
 * [`haswell-hdmi-audio-fix.patch`](haswell-hdmi-audio-fix.patch): Unified diff patch for `sound/hda/controllers/intel.c`.
 * [`install-patched-driver.sh`](install-patched-driver.sh): Script to back up the stock driver, install the patched module, and reload the audio subsystem.
 * [`restore-stock-driver.sh`](restore-stock-driver.sh): 100% clean rollback script to restore the original stock driver.
+* [`test-sound.sh`](test-sound.sh): Plays a ding sound against the default audio sink to verify sound output.
 * [`setup-4k60-display.sh`](setup-4k60-display.sh): Shell script to apply the 4K@60Hz CVT-RB modeline.
 * [`display-4k60.desktop`](display-4k60.desktop): XDG autostart entry for automatic 4K@60Hz activation on login.
 * [`Makefile`](Makefile): Compiles the patched module against your currently running kernel headers (automatically fetches sound drivers and applies the patch on first run).

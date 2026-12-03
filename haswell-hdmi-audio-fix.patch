@@ -1,12 +1,323 @@
 --- src/sound/hda/controllers/intel.c.orig	2026-10-09 13:54:19.182338317 +0900
-+++ src/sound/hda/controllers/intel.c	2026-10-14 09:56:25.680639203 +0900
-@@ -269,7 +269,8 @@
++++ src/sound/hda/controllers/intel.c	2026-11-27 07:12:44.100979599 +0900
+@@ -269,8 +269,9 @@
  
  /* HSW HDMI */
  #define AZX_DCAPS_INTEL_HASWELL \
 -	(/*AZX_DCAPS_ALIGN_BUFSIZE |*/ AZX_DCAPS_COUNT_LPIB_DELAY |\
+-	 AZX_DCAPS_PM_RUNTIME | AZX_DCAPS_I915_COMPONENT |\
 +	(/*AZX_DCAPS_ALIGN_BUFSIZE |*/ AZX_DCAPS_POSFIX_LPIB |\
 +	 AZX_DCAPS_NO_64BIT |\
- 	 AZX_DCAPS_PM_RUNTIME | AZX_DCAPS_I915_COMPONENT |\
++	 AZX_DCAPS_I915_COMPONENT |\
  	 AZX_DCAPS_SNOOP_TYPE(SCH))
  
+ /* Broadwell HDMI can't use position buffer reliably, force to use LPIB */
+@@ -624,6 +625,9 @@
+ 		return ok;
+ 	} else if (ok == 0) {
+ 		/* bogus IRQ, process it later */
++		dev_info_ratelimited(chip->card->dev,
++				     "hda-intel: azx_position_check bogus IRQ, scheduling irq_pending_work (bdl_pos_adj=%d)\n",
++				     chip->bdl_pos_adj);
+ 		azx_dev->irq_pending = 1;
+ 		schedule_work(&hda->irq_pending_work);
+ 	}
+@@ -661,8 +665,12 @@
+ 		return 1;
+ 
+ 	wallclk = azx_readl(chip, WALLCLK) - azx_dev->core.start_wallclk;
+-	if (wallclk < (azx_dev->core.period_wallclk * 2) / 3)
++	if (wallclk < (azx_dev->core.period_wallclk * 2) / 3) {
++		dev_info_ratelimited(chip->card->dev,
++				     "hda-intel: azx_position_ok too early wallclk (%u < %lu), skipping\n",
++				     wallclk, (azx_dev->core.period_wallclk * 2) / 3);
+ 		return -1;	/* bogus (too early) interrupt */
++	}
+ 
+ 	if (chip->get_position[stream])
+ 		pos = chip->get_position[stream](chip, azx_dev);
+@@ -691,9 +699,15 @@
+ 		      "hda-intel: zero azx_dev->period_bytes"))
+ 		return -1; /* this shouldn't happen! */
+ 	if (wallclk < (azx_dev->core.period_wallclk * 5) / 4 &&
+-	    pos % azx_dev->core.period_bytes > azx_dev->core.period_bytes / 2)
++	    pos % azx_dev->core.period_bytes > azx_dev->core.period_bytes / 2) {
+ 		/* NG - it's below the first next period boundary */
++		dev_info_ratelimited(chip->card->dev,
++				     "hda-intel: azx_position_ok below period boundary (wallclk=%u/%lu, pos=%u, period=%u, ret=%d)\n",
++				     wallclk, azx_dev->core.period_wallclk, pos,
++				     azx_dev->core.period_bytes,
++				     chip->bdl_pos_adj ? 0 : -1);
+ 		return chip->bdl_pos_adj ? 0 : -1;
++	}
+ 	azx_dev->core.start_wallclk += wallclk;
+ 
+ 	if (azx_dev->core.no_period_wakeup)
+@@ -710,6 +724,10 @@
+ 	target = runtime->hw_ptr_interrupt + runtime->period_size;
+ 	if (hwptr < target) {
+ 		/* too early wakeup, process it later */
++		dev_info_ratelimited(chip->card->dev,
++				     "hda-intel: azx_position_ok hwptr < target (%lu < %lu, pos=%u, ret=%d)\n",
++				     hwptr, target, pos,
++				     chip->bdl_pos_adj ? 0 : -1);
+ 		return chip->bdl_pos_adj ? 0 : -1;
+ 	}
+ 
+@@ -757,6 +775,9 @@
+ 		spin_unlock_irq(&bus->reg_lock);
+ 		if (!pending)
+ 			return;
++		dev_info_ratelimited(chip->card->dev,
++				     "hda-intel: azx_irq_pending_work stalling with msleep(1) (pending=%d)\n",
++				     pending);
+ 		msleep(1);
+ 	}
+ }
+@@ -899,6 +920,9 @@
+ 
+ static void __azx_shutdown_chip(struct azx *chip, bool skip_link_reset)
+ {
++	dev_info(chip->card->dev,
++		 "hda-intel: __azx_shutdown_chip (skip_link_reset=%d, releasing display_power)\n",
++		 skip_link_reset);
+ 	azx_stop_chip(chip);
+ 	if (!skip_link_reset)
+ 		azx_enter_link_reset(chip);
+@@ -986,6 +1010,10 @@
+ 	/* Read STATESTS before controller reset */
+ 	status = azx_readw(chip, STATESTS);
+ 
++	dev_info(chip->card->dev,
++		 "hda-intel: __azx_runtime_resume (need_i915_power=%d, statests=0x%x, pm_prepared=%d)\n",
++		 hda->need_i915_power, status, chip->pm_prepared);
++
+ 	azx_init_pci(chip);
+ 	hda_intel_init_chip(chip, true);
+ 
+@@ -1001,8 +1029,10 @@
+ 	}
+ 
+ 	/* power down again for link-controlled chips */
+-	if (!hda->need_i915_power)
++	if (!hda->need_i915_power) {
++		dev_info(chip->card->dev, "hda-intel: __azx_runtime_resume releasing display_power\n");
+ 		display_power(chip, false);
++	}
+ }
+ 
+ static int azx_prepare(struct device *dev)
+@@ -1014,6 +1044,7 @@
+ 		return 0;
+ 
+ 	chip = card->private_data;
++	dev_info(chip->card->dev, "hda-intel: azx_prepare (entering D3hot)\n");
+ 	chip->pm_prepared = 1;
+ 	snd_power_change_state(card, SNDRV_CTL_POWER_D3hot);
+ 
+@@ -1034,6 +1065,7 @@
+ 		return;
+ 
+ 	chip = card->private_data;
++	dev_info(chip->card->dev, "hda-intel: azx_complete (restoring D0)\n");
+ 	snd_power_change_state(card, SNDRV_CTL_POWER_D0);
+ 	chip->pm_prepared = 0;
+ }
+@@ -1047,6 +1079,7 @@
+ 		return 0;
+ 
+ 	chip = card->private_data;
++	dev_info(chip->card->dev, "hda-intel: azx_suspend (system sleep)\n");
+ 	azx_shutdown_chip(chip);
+ 
+ 	trace_azx_suspend(chip);
+@@ -1062,6 +1095,7 @@
+ 		return 0;
+ 
+ 	chip = card->private_data;
++	dev_info(chip->card->dev, "hda-intel: azx_resume (system wake)\n");
+ 
+ 	__azx_runtime_resume(chip);
+ 
+@@ -1109,6 +1143,8 @@
+ 		return 0;
+ 	chip = card->private_data;
+ 
++	dev_info(chip->card->dev, "hda-intel: azx_runtime_suspend (entering D3, power_save=%d)\n", power_save);
++
+ 	/* enable controller wake up event */
+ 	azx_writew(chip, WAKEEN, azx_readw(chip, WAKEEN) | STATESTS_INT_MASK);
+ 
+@@ -1125,6 +1161,9 @@
+ 	if (!azx_is_pm_ready(card))
+ 		return 0;
+ 	chip = card->private_data;
++
++	dev_info(chip->card->dev, "hda-intel: azx_runtime_resume (waking to D0)\n");
++
+ 	__azx_runtime_resume(chip);
+ 
+ 	/* disable controller Wake Up event*/
+@@ -1149,13 +1188,20 @@
+ 		return 0;
+ 
+ 	if (!power_save_controller || !azx_has_pm_runtime(chip) ||
+-	    azx_bus(chip)->codec_powered || !chip->running)
++	    azx_bus(chip)->codec_powered || !chip->running) {
++		dev_info(chip->card->dev, "hda-intel: azx_runtime_idle busy (ps_ctrl=%d, pm_rt=%d, codec_pwr=%lu, run=%d)\n",
++			 power_save_controller, !!azx_has_pm_runtime(chip),
++			 azx_bus(chip)->codec_powered, chip->running);
+ 		return -EBUSY;
++	}
+ 
+ 	/* ELD notification gets broken when HD-audio bus is off */
+-	if (needs_eld_notify_link(chip))
++	if (needs_eld_notify_link(chip)) {
++		dev_info(chip->card->dev, "hda-intel: azx_runtime_idle busy (needs_eld_notify_link)\n");
+ 		return -EBUSY;
++	}
+ 
++	dev_info(chip->card->dev, "hda-intel: azx_runtime_idle permitting runtime suspend\n");
+ 	return 0;
+ }
+ 
+@@ -1339,6 +1385,10 @@
+ 	if (hda->freed)
+ 		return;
+ 
++	dev_info(chip->card->dev,
++		 "hda-intel: azx_free (running=%d, pm_runtime=%d, need_i915_power=%d)\n",
++		 chip->running, !!azx_has_pm_runtime(chip), hda->need_i915_power);
++
+ 	if (azx_has_pm_runtime(chip) && chip->running) {
+ 		pm_runtime_get_noresume(&pci->dev);
+ 		pm_runtime_forbid(&pci->dev);
+@@ -1555,7 +1605,7 @@
+ 		return POS_FIX_FIFO;
+ 	}
+ 	if (chip->driver_caps & AZX_DCAPS_POSFIX_LPIB) {
+-		dev_dbg(chip->card->dev, "Using LPIB position fix\n");
++		dev_info(chip->card->dev, "hda-intel: position_fix selected LPIB (AZX_DCAPS_POSFIX_LPIB)\n");
+ 		return POS_FIX_LPIB;
+ 	}
+ 	if (chip->driver_type == AZX_DRIVER_SKL) {
+@@ -1592,6 +1642,12 @@
+ 	if (fix == POS_FIX_FIFO)
+ 		chip->get_delay[0] = chip->get_delay[1] =
+ 			azx_get_delay_from_fifo;
++
++	dev_info(chip->card->dev,
++		 "hda-intel: assign_position_fix (fix=%d, lpib_cap=%d, count_lpib_delay=%d, get_delay=%d)\n",
++		 fix, !!(chip->driver_caps & AZX_DCAPS_POSFIX_LPIB),
++		 !!(chip->driver_caps & AZX_DCAPS_COUNT_LPIB_DELAY),
++		 !!chip->get_delay[0]);
+ }
+ 
+ /*
+@@ -1819,6 +1875,10 @@
+ 	else
+ 		chip->bdl_pos_adj = bdl_pos_adj[dev];
+ 
++	dev_info(chip->card->dev,
++		 "hda-intel: azx_create (bdl_pos_adj=%d, param=%d, position_fix_param=%d, driver_caps=0x%x)\n",
++		 chip->bdl_pos_adj, bdl_pos_adj[dev], position_fix[dev], chip->driver_caps);
++
+ 	err = azx_bus_init(chip, model[dev]);
+ 	if (err < 0)
+ 		return err;
+@@ -1937,7 +1997,7 @@
+ 
+ 	/* disable 64bit DMA address on some devices */
+ 	if (chip->driver_caps & AZX_DCAPS_NO_64BIT) {
+-		dev_dbg(card->dev, "Disabling 64bit DMA\n");
++		dev_info(card->dev, "hda-intel: AZX_DCAPS_NO_64BIT active, clearing GCAP_64OK (gcap=0x%x)\n", gcap);
+ 		gcap &= ~AZX_GCAP_64OK;
+ 	}
+ 
+@@ -1957,6 +2017,9 @@
+ 	if (dma_set_mask_and_coherent(&pci->dev, DMA_BIT_MASK(dma_bits)))
+ 		dma_set_mask_and_coherent(&pci->dev, DMA_BIT_MASK(32));
+ 	dma_set_max_seg_size(&pci->dev, UINT_MAX);
++	dev_info(card->dev,
++		 "hda-intel: DMA mask configured (dma_bits=%u, no64=%d, gcap=0x%x)\n",
++		 dma_bits, !!(chip->driver_caps & AZX_DCAPS_NO_64BIT), gcap);
+ 
+ 	if (chip->msi && chip->driver_caps & AZX_DCAPS_NO_MSI64) {
+ 		dev_dbg(card->dev, "Restricting MSI to %u-bit\n", dma_bits);
+@@ -2027,6 +2090,10 @@
+ 	if (azx_acquire_irq(chip, 0) < 0)
+ 		return -EBUSY;
+ 
++	dev_info(card->dev,
++		 "hda-intel: azx_first_init done (bclk synced, codec_mask=0x%lx, irq=%d, msi=%d, snoop=%d)\n",
++		 bus->codec_mask, bus->irq, chip->msi, chip->snoop);
++
+ 	strscpy(card->driver, "HDA-Intel");
+ 	strscpy(card->shortname, driver_short_names[chip->driver_type],
+ 		sizeof(card->shortname));
+@@ -2209,6 +2276,9 @@
+ 		/* HSW/BDW controllers need this power */
+ 		if (HDA_CONTROLLER_IN_GPU(pci))
+ 			hda->need_i915_power = true;
++
++		dev_info(card->dev, "hda-intel: i915 component bound (need_i915_power=%d)\n",
++			 hda->need_i915_power);
+ 	}
+ #else
+ 	if (HDA_CONTROLLER_IN_GPU(pci))
+@@ -2321,6 +2391,9 @@
+ 		dev_info(chip->card->dev, "Forcing power_save to 0 via option\n");
+ 		val = 0;
+ 	}
++	dev_info(chip->card->dev,
++		 "hda-intel: power_save=%ds (ps_ctrl=%d, pm_blacklist=%d, runtime_pm_disabled=%d)\n",
++		 val, power_save_controller, pm_blacklist, hda->runtime_pm_disabled);
+ 	snd_hda_set_power_save(&chip->bus, val * 1000);
+ }
+ 
+@@ -2351,6 +2424,7 @@
+ 	 * this power. For other platforms, like Baytrail/Braswell, only the
+ 	 * display codec needs the power and it can be released after probe.
+ 	 */
++	dev_info(chip->card->dev, "hda-intel: azx_probe_continue requesting display_power(true)\n");
+ 	display_power(chip, true);
+ 
+ 	err = azx_first_init(chip);
+@@ -2409,8 +2483,23 @@
+ 		pm_runtime_use_autosuspend(&pci->dev);
+ 		pm_runtime_allow(&pci->dev);
+ 		pm_runtime_put_autosuspend(&pci->dev);
++		dev_info(chip->card->dev, "hda-intel: runtime PM enabled (autosuspend allowed)\n");
++	} else {
++		dev_info(chip->card->dev, "hda-intel: runtime PM disabled (AZX_DCAPS_PM_RUNTIME not set)\n");
+ 	}
+ 
++	dev_info(chip->card->dev,
++		 "hda-intel: card registered (pm_runtime=%d, lpib=%d, count_lpib_delay=%d, no64=%d, i915_comp=%d, need_i915_power=%d, bdl_pos_adj=%d, snoop=%d, use_posbuf=%d)\n",
++		 !!azx_has_pm_runtime(chip),
++		 !!(chip->driver_caps & AZX_DCAPS_POSFIX_LPIB),
++		 !!(chip->driver_caps & AZX_DCAPS_COUNT_LPIB_DELAY),
++		 !!(chip->driver_caps & AZX_DCAPS_NO_64BIT),
++		 !!(chip->driver_caps & AZX_DCAPS_I915_COMPONENT),
++		 hda->need_i915_power,
++		 chip->bdl_pos_adj,
++		 chip->snoop,
++		 azx_bus(chip)->use_posbuf);
++
+ out_free:
+ 	if (err < 0) {
+ 		pci_set_drvdata(pci, NULL);
+@@ -2418,8 +2507,12 @@
+ 		return err;
+ 	}
+ 
+-	if (!hda->need_i915_power)
++	if (!hda->need_i915_power) {
++		dev_info(chip->card->dev, "hda-intel: azx_probe_continue releasing display_power\n");
+ 		display_power(chip, false);
++	} else {
++		dev_info(chip->card->dev, "hda-intel: azx_probe_continue keeping display_power active\n");
++	}
+ 	complete_all(&hda->probe_wait);
+ 	to_hda_bus(bus)->bus_probing = 0;
+ 	hda->probe_retry = 0;
